@@ -17,22 +17,32 @@ object Crypto {
  fun derive(k:ByteArray)=hmac(hmac(ByteArray(32),k),"backup encryption".toByteArray()+byteArrayOf(1))
  private fun cipher(k:ByteArray,iv:ByteArray)=Cipher.getInstance("AES/GCM/NoPadding").apply{init(Cipher.DECRYPT_MODE,SecretKeySpec(k,"AES"),GCMParameterSpec(128,iv))}
  fun decrypt(src:File,dst:File,key:ByteArray,format:String) {
-  require(src.length() in 100..(32L*1024*1024)) { "Backup maksimal 32 MiB pada versi ini" }
-  val b=src.readBytes(); val candidates=mutableListOf<Pair<Int,Int>>()
+  require(src.length() in 100..(1024L*1024*1024)) { "Backup maksimal 1 GiB" }
+  val b=ByteArray(minOf(4096L,src.length()).toInt()); DataInputStream(src.inputStream()).use{it.readFully(b)}; val candidates=mutableListOf<Pair<Int,Int>>()
   if(format=="crypt12" || format=="Auto") candidates.add(67 to 51)
   if(format!="crypt12") {
    var len=0; var p=0; var shift=0
    while(p<3){val x=b[p++].toInt() and 255;len=len or ((x and 127) shl shift);if(x<128)break;shift+=7}
-   for(start in listOf(p,p+1)) { val end=start+len; if(end in 20..minOf(4096,b.size-32)) for(i in start until end-16) if((b[i].toInt() and 255)==16) candidates.add(end to i+1) }
+   for(start in listOf(p,p+1)) { val end=start+len; if(end in 20..minOf(b.size,4096)) for(i in start until end-16) if((b[i].toInt() and 255)==16) candidates.add(end to i+1) }
   }
   val derived=derive(key); val keys=when(format){"crypt15"->listOf(derived,key);"crypt12","crypt14"->listOf(key);else->listOf(key,derived)}
   try { for((offset,ivOffset) in candidates.distinct()) for(k in keys) for(tail in listOf(16,20,0,4)) {
-   val end=b.size-tail; if(end<=offset+16 || ivOffset+16>offset)continue
+   val end=src.length()-tail; if(end<=offset+16 || ivOffset+16>offset)continue
    val iv=b.copyOfRange(ivOffset,ivOffset+16)
-   val plain=try { cipher(k,iv).doFinal(b,offset,end-offset) } catch(_:java.security.GeneralSecurityException){continue}
-   try { val signature="SQLite format 3\u0000".toByteArray(); val input=if(plain.size>=16 && plain.copyOfRange(0,16).contentEquals(signature)) ByteArrayInputStream(plain) else InflaterInputStream(ByteArrayInputStream(plain))
-    input.use { stream -> val head=ByteArray(16); DataInputStream(stream).readFully(head); require(head.contentEquals(signature)); dst.outputStream().use { out -> out.write(head); val buf=ByteArray(65536); var total=16L; while(true){val n=stream.read(buf);if(n<0)break;total+=n;require(total<=512L*1024*1024){"Database terlalu besar"};out.write(buf,0,n)} } }; return
-   } catch(_:Exception){dst.delete()} finally {plain.fill(0)}
+   val temp=File(dst.parentFile,"compressed.tmp")
+   try {
+    val g=org.bouncycastle.crypto.modes.GCMBlockCipher(org.bouncycastle.crypto.engines.AESEngine())
+    g.init(false,org.bouncycastle.crypto.params.AEADParameters(org.bouncycastle.crypto.params.KeyParameter(k),128,iv))
+    RandomAccessFile(src,"r").use { input -> input.seek(offset.toLong()); temp.outputStream().use { out ->
+     val buf=ByteArray(65536); val decoded=ByteArray(65600); var remaining=end-offset
+     while(remaining>0){val n=minOf(remaining,buf.size.toLong()).toInt();input.readFully(buf,0,n);val count=g.processBytes(buf,0,n,decoded,0);out.write(decoded,0,count);remaining-=n}
+     val count=g.doFinal(decoded,0);out.write(decoded,0,count);decoded.fill(0)
+    } }
+    val signature="SQLite format 3\u0000".toByteArray()
+    val raw=BufferedInputStream(temp.inputStream()); raw.mark(16); val probe=ByteArray(16); DataInputStream(raw).readFully(probe);raw.reset()
+    val stream=if(probe.contentEquals(signature)) raw else InflaterInputStream(raw)
+    stream.use { input -> val head=ByteArray(16);DataInputStream(input).readFully(head);require(head.contentEquals(signature));dst.outputStream().use { out -> out.write(head);val buf=ByteArray(65536);var total=16L;while(true){val n=input.read(buf);if(n<0)break;total+=n;require(total<=4L*1024*1024*1024){"Database terlalu besar"};out.write(buf,0,n)} } };return
+   } catch(_:Exception){dst.delete()} finally {temp.delete()}
   }; error("Dekripsi gagal: key tidak cocok, format belum didukung, atau backup rusak") } finally {derived.fill(0);b.fill(0)}
  }
 }
